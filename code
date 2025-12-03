@@ -1,0 +1,164 @@
+import pandas as pd
+import numpy as np
+
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_squared_error, r2_score
+races        = pd.read_csv("/content/races.csv")
+results      = pd.read_csv("/content/results.csv")
+drivers      = pd.read_csv("/content/drivers.csv")
+constructors = pd.read_csv("/content/constructors.csv")
+circuits     = pd.read_csv("/content/circuits.csv")
+
+print("races:", races.shape)
+print("results:", results.shape)
+print("drivers:", drivers.shape)
+print("constructors:", constructors.shape)
+print("circuits:", circuits.shape)
+
+races_small = races[["raceId", "year", "round", "name", "circuitId", "date"]]
+drivers_small = drivers[["driverId", "driverRef", "code", "forename", "surname", "dob", "nationality"]]
+constructors_small = constructors[["constructorId", "constructorRef", "name", "nationality"]]
+constructors_small = constructors_small.rename(columns={"name": "constructor_name", "nationality": "constructor_nationality"})
+circuits_small = circuits[["circuitId", "circuitRef", "name", "location", "country"]]
+circuits_small = circuits_small.rename(columns={"name": "circuit_name"})
+
+
+df = results.merge(races_small, on="raceId", how="left")
+df = df.merge(drivers_small, on="driverId", how="left")
+df = df.merge(constructors_small, on="constructorId", how="left")
+df = df.merge(circuits_small, on="circuitId", how="left")
+
+print("Merged shape:", df.shape)
+df.head()
+
+
+df = df[(df["year"] >= 2014) & (df["year"] <= 2023)].copy()
+
+df = df[~df["points"].isna()].copy()
+
+df["date"] = pd.to_datetime(df["date"], errors="coerce")
+df["dob"]  = pd.to_datetime(df["dob"], errors="coerce")
+
+# Drop rows where we can't compute age
+df = df.dropna(subset=["date", "dob"]).copy()
+
+print("After season filter & date cleanup:", df.shape)
+df[["year", "round", "forename", "surname", "points"]].head()
+# Driver age at race (in years)
+df["driver_age"] = (df["date"] - df["dob"]).dt.days / 365.25
+
+df = df.sort_values(["driverId", "year", "round"])
+
+df["driver_points_before"] = (
+    df.groupby("driverId")["points"]
+      .cumsum()
+      .shift(fill_value=0)
+)
+
+df = df.sort_values(["constructorId", "year", "round"])
+df["constructor_points_before"] = (
+    df.groupby("constructorId")["points"]
+      .cumsum()
+      .shift(fill_value=0)
+)
+
+df = df.sort_values(["year", "round", "driverId"]).reset_index(drop=True)
+
+df[["year", "round", "grid", "points", "driver_age",
+    "driver_points_before", "constructor_points_before"]].head()
+
+target_col = "points"
+
+numeric_features = [
+    "grid",
+    "driver_age",
+    "driver_points_before",
+    "constructor_points_before",
+    "year",
+    "round",
+]
+
+categorical_features = [
+    "constructorRef",
+    "circuitRef",
+]
+
+df_model = df.dropna(subset=numeric_features).copy()
+
+df_model["grid"] = pd.to_numeric(df_model["grid"], errors="coerce")
+df_model = df_model.dropna(subset=["grid"]).copy()
+
+X = df_model[numeric_features + categorical_features].copy()
+y = df_model[target_col].astype(float)
+
+X_encoded = pd.get_dummies(X, columns=categorical_features, drop_first=True)
+
+print("Modeling dataset shape:", X_encoded.shape)
+X_encoded.head()
+  X_train, X_test, y_train, y_test = train_test_split(
+    X_encoded, y, test_size=0.2, random_state=42
+)
+
+rf = RandomForestRegressor(
+    n_estimators=300,
+    random_state=42,
+    n_jobs=-1
+)
+
+rf.fit(X_train, y_train)
+
+y_pred = rf.predict(X_test)
+
+rmse = np.sqrt(mean_squared_error(y_test, y_pred))
+r2   = r2_score(y_test, y_pred)
+
+print(f"RMSE: {rmse:.3f}")
+print(f"R²:   {r2:.3f}")
+importances = rf.feature_importances_
+feature_names = X_encoded.columns
+
+fi = pd.DataFrame({
+    "feature": feature_names,
+    "importance": importances
+}).sort_values("importance", ascending=False)
+
+plt.figure(figsize=(10, 6))
+sns.barplot(data=fi.head(20), x="importance", y="feature")
+plt.title("Top 20 Feature Importances (Random Forest)")
+plt.tight_layout()
+plt.show()
+
+fi.head(20)
+plt.figure(figsize=(6, 6))
+sns.scatterplot(x=y_test, y=y_pred, alpha=0.5)
+plt.plot([0, y_test.max()], [0, y_test.max()], linestyle="--")
+plt.xlabel("Actual Points")
+plt.ylabel("Predicted Points")
+plt.title("Actual vs Predicted Driver Race Points")
+plt.tight_layout()
+plt.show()
+
+test_results = df_model.loc[y_test.index, [
+    "year", "round", "raceId", "forename", "surname",
+    "constructor_name", "circuit_name", "grid"
+]].copy()
+
+test_results["actual_points"]    = y_test
+test_results["predicted_points"] = y_pred
+test_results["abs_error"]        = (y_test - y_pred).abs()
+
+worst_5 = test_results.sort_values("abs_error", ascending=False).head(5)
+worst_5
+
+residuals = y_test - y_pred
+
+plt.figure(figsize=(8, 4))
+sns.histplot(residuals, bins=30, kde=True)
+plt.title("Distribution of Residuals (Actual - Predicted Points)")
+plt.xlabel("Residual (points)")
+plt.tight_layout()
+plt.show()
